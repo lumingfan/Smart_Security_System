@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h3>🚨 历史报警记录</h3>
+    <button class="btn btn-outline-primary btn-sm" @click="fetchEvents">刷新</button>
+</div>
+
+<div class="row">
+    <div class="col-md-12">
+        <div v-if="events.length === 0" class="alert alert-secondary text-center">
+            暂无报警记录
+        </div>
+        
+        <div class="table-responsive" v-else>
+            <table class="table table-hover table-striped">
+                <thead class="table-dark">
+                    <tr>
+                        <th>ID</th>
+                        <th>报警时间</th>
+                        <th>置信度</th>
+                        <th>邮件通知</th>
+                        <th>抓拍快照</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr v-for="event in events" :key="event.id">
+                        <td>[[ event.id ]]</td>
+                        <td>[[ event.timestamp ]]</td>
+                        <td>
+                            <span class="badge bg-danger">[[ (event.confidence * 100).toFixed(1) ]]%</span>
+                        </td>
+                        <td>
+                            <span v-if="event.is_emailed" class="badge bg-success">已发送</span>
+                            <span v-else class="badge bg-secondary">未发送</span>
+                        </td>
+                        <td>
+                            <!-- 加上 /static/ 前缀 -->
+                            <a :href="'/static/' + event.snapshot_url" target="_blank">
+                                <img :src="'/static/' + event.snapshot_url" height="50" class="rounded border">
+                            </a>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    createApp({
+        delimiters: ['[[', ']]'],
+        setup() {
+            const events = ref([]);
+
+            const fetchEvents = async () => {
+                try {
+                    const res = await fetch('/api/events');
+                    if(res.ok) {
+                        const json = await res.json();
+                        events.value = json.data;
+                    }
+                } catch (e) { console.error(e); }
+            };
+
+            onMounted(() => {
+                fetchEvents();
+            });
+
+            return { events, fetchEvents }
+        }
+    }).mount('#app');
+</script>
+{% endblock %}
