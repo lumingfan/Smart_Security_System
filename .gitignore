@@ -16,6 +16,7 @@ static/captures/
 
 # 忽略人脸识别的白名单底库 (非常重要!)
 known_faces/
+app/weights/
 
 # 忽略中间生成的临时图片或视频(如果有)
 *.jpg

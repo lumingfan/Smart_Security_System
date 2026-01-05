@@ -9,6 +9,7 @@ from app import db
 from app.models import User, Event
 from app.camera_core import CameraSystem
 
+
 # 创建蓝图
 main = Blueprint('main', __name__)
 

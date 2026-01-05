@@ -7,12 +7,19 @@ import uuid
 from datetime import datetime
 from app import db # 导入 db 对象
 # 注意：不能在这里直接导入 Event，因为可能会导致循环引用。我们在函数内部导入。
+import logging
+logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 修正路径：回退一级到项目根目录，再找 static
 PROJECT_ROOT = os.path.dirname(BASE_DIR) 
-MODEL_PATH = os.path.join(BASE_DIR, 'weights', 'face_detection_yunet_2023mar.onnx')
+WEIGHTS_DIR = os.path.join(BASE_DIR, 'weights')
 CAPTURE_DIR = os.path.join(PROJECT_ROOT, 'static', 'captures')
+KNOWN_FACES_DIR = os.path.join(PROJECT_ROOT, 'known_faces')
+
+# 模型路径
+DETECTOR_PATH = os.path.join(WEIGHTS_DIR, 'face_detection_yunet_2023mar.onnx')
+RECOGNIZER_PATH = os.path.join(WEIGHTS_DIR, 'face_recognition_sface_2021dec.onnx')
 
 class CameraSystem:
     _instance = None
@@ -43,34 +50,94 @@ class CameraSystem:
         self.last_alarm_time = 0
         self.cooldown_seconds = 30 # 30秒冷却时间
         
+        # 1. 初始化检测模型 (YuNet)
+        self.detector = cv2.FaceDetectorYN.create(
+            model=DETECTOR_PATH, config="", input_size=(320, 320),
+            score_threshold=0.6, nms_threshold=0.3, top_k=5000
+        )
+        
+        # 2. 初始化识别模型 (SFace)
+        self.recognizer = cv2.FaceRecognizerSF.create(
+            model=RECOGNIZER_PATH, config=""
+        )
+        # 3. 加载白名单
+        self.known_embeddings = {} # 格式: {'name': embedding_array}
+        self._load_known_faces()
+
         # 确保图片存储目录存在
         if not os.path.exists(CAPTURE_DIR):
             os.makedirs(CAPTURE_DIR)
 
-        # 加载模型
-        self.face_detector = cv2.FaceDetectorYN.create(
-            model=MODEL_PATH,
-            config="",
-            input_size=(320, 320),
-            score_threshold=0.6,
-            nms_threshold=0.3,
-            top_k=5000
-        )
-
         threading.Thread(target=self._update, daemon=True).start()
         self.initialized = True
-        print(f"[Core] Camera System initialized with App Context: {app.name}")
-
-    def _trigger_alarm(self, frame, confidence):
-        """触发报警：存图 + 写库 + 发邮件"""
-        current_time = time.time()
-        
-        # 1. 检查冷却时间
-        if current_time - self.last_alarm_time < self.cooldown_seconds:
-            print(f"[Core] 冷却中，跳过报警 (剩余 {int(self.cooldown_seconds - (current_time - self.last_alarm_time))}s)")
+        logger.info(f"[Core] Camera System initialized with App Context: {app.name}")
+    
+    def _load_known_faces(self):
+        """读取 known_faces 文件夹下的图片并预先提取特征"""
+        if not os.path.exists(KNOWN_FACES_DIR):
+            os.makedirs(KNOWN_FACES_DIR)
             return
 
-        print(f"[Core] !!! 检测到入侵 (conf={confidence:.2f}) !!!")
+        logger.info("[Core] Loading known faces...")
+        for filename in os.listdir(KNOWN_FACES_DIR):
+            if filename.lower().endswith(('.jpg', '.jpeg', '.png')):
+                name = os.path.splitext(filename)[0]
+                path = os.path.join(KNOWN_FACES_DIR, filename)
+                
+                # 读取图片
+                img = cv2.imread(path)
+                if img is None: continue
+                
+                # 检测人脸
+                h, w, _ = img.shape
+                self.detector.setInputSize((w, h))
+                _, faces = self.detector.detect(img)
+                
+                if faces is not None and len(faces) > 0:
+                    # 提取第一张脸的特征
+                    face_feature = self.recognizer.feature(self.recognizer.alignCrop(img, faces[0]))
+                    self.known_embeddings[name] = face_feature
+                    logger.info(f"  -> Loaded: {name}")
+                else:
+                    logger.warning(f"  -> Warning: No face detected in {filename}")
+
+    def _match_face(self, face_feature):
+        """
+        对比特征向量
+        SFace 推荐阈值: Cosine Similarity > 0.363 (这里我们可以严一点设为 0.4)
+        返回: (name, score) 如果是陌生人 name='Unknown'
+        """
+        max_score = 0.0
+        best_match = "Unknown"
+        
+        for name, known_feat in self.known_embeddings.items():
+            # 计算余弦相似度 (Cosine Similarity)
+            score = self.recognizer.match(face_feature, known_feat, cv2.FaceRecognizerSF_FR_COSINE)
+            if score > max_score:
+                max_score = score
+                best_match = name
+        
+        # 阈值判定
+        if max_score > 0.4: # 阈值可调，越高越严
+            return best_match, max_score
+        else:
+            return "Unknown", max_score
+
+    def _trigger_alarm(self, frame, confidence,face_name):
+        """触发报警：存图 + 写库 + 发邮件"""
+        current_time = time.time()
+
+           # --- 核心修改：如果是熟人，直接返回，不报警 ---
+        if face_name != "Unknown":
+            # print(f"[Core] 识别到熟人: {face_name} (跳过报警)")
+            return
+
+        if current_time - self.last_alarm_time < self.cooldown_seconds:
+            return
+        
+
+
+        logger.info(f"[Core] !!! 检测到入侵 (conf={confidence:.2f}) !!!")
         self.last_alarm_time = current_time
         
         # 2. 生成文件名和路径
@@ -96,25 +163,44 @@ class CameraSystem:
         
         try:
             with self.app.app_context():
+                # --- 新增逻辑：检查上次发送邮件的时间 ---
+                should_send_email = True
+                
+                # 查询最近一条已发送邮件的记录
+                last_emailed_event = Event.query.filter_by(is_emailed=True)\
+                                                .order_by(Event.timestamp.desc())\
+                                                .first()
+                
+                if last_emailed_event:
+                    # 计算时间差
+                    # 注意：确保 Event.timestamp 和 datetime.now() 时区一致，通常都是存的 naive datetime 或 UTC
+                    time_diff = datetime.now() - last_emailed_event.timestamp
+                    
+                    # 如果时间差小于 1 小时 (3600秒)
+                    if time_diff.total_seconds() < 3600:
+                        should_send_email = False
+                        logger.info(f"[Core] 距离上次邮件发送仅 {int(time_diff.total_seconds() // 60)} 分钟，本次不发送邮件。")
+
+                # --- 记录本次事件 ---
                 new_event = Event(
                     snapshot_url=rel_path,
                     confidence=float(confidence),
-                    is_emailed=True # 假设邮件发送成功
+                    is_emailed=should_send_email  # 根据判断结果记录状态
                 )
                 db.session.add(new_event)
                 db.session.commit()
-                print(f"[Core] 数据库记录已添加: ID {new_event.id}")
+                logger.info(f"[Core] 数据库记录已添加: ID {new_event.id} (发送邮件: {should_send_email})")
                 
-                # 5. 发送邮件 (异步)
-                send_alert_email(self.app, full_path, new_event.timestamp)
+                # 5. 发送邮件 (仅当 should_send_email 为 True 时)
+                if should_send_email:
+                    send_alert_email(self.app, full_path, new_event.timestamp)
+                    logger.info("[Core] 邮件发送任务已提交")
                 
         except Exception as e:
-            print(f"[Error] Database error: {e}")
+            logger.info(f"[Error] Database/Mail logic error: {e}")
+            # 即使数据库出错，建议不要让程序崩溃，可以将异常记录日志
 
     def _update(self):
-        # ... (这里前面的摄像头打开代码保持不变，为节省篇幅略去) ...
-        # 请务必保留 M2 中的 cap = cv2.VideoCapture(0) 等逻辑
-        # --------------------------------------------------
         if platform.system() == "Darwin":
             cap = cv2.VideoCapture(0)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -122,30 +208,38 @@ class CameraSystem:
         else:
             cap = cv2.VideoCapture(0)
 
-        if not cap.isOpened():
-            self.stopped = True
-            return
+        if not cap.isOpened(): return
 
         frame_count = 0
         while not self.stopped:
             ret, raw_frame = cap.read()
-            if not ret:
-                time.sleep(0.01)
-                continue
+            if not ret: continue
             
             h, w, _ = raw_frame.shape
             
-            # --- AI 推理 ---
+            # --- AI 处理 ---
             if frame_count % 3 == 0:
-                self.face_detector.setInputSize((w, h))
-                _, self.detections = self.face_detector.detect(raw_frame)
+                self.detector.setInputSize((w, h))
+                _, self.detections = self.detector.detect(raw_frame)
                 
-                # --- 新增：报警检查逻辑 ---
-                if self.detections is not None and len(self.detections) > 0:
-                    # 取第一个人脸的置信度
-                    conf = self.detections[0][-1]
-                    # 触发报警 (传入未画框的原始帧)
-                    self._trigger_alarm(raw_frame, conf)
+                current_face_name = "Unknown"
+                
+                if self.detections is not None:
+                    for face in self.detections:
+                        # 1. 裁剪并对齐人脸
+                        aligned_face = self.recognizer.alignCrop(raw_frame, face)
+                        # 2. 提取特征
+                        face_feat = self.recognizer.feature(aligned_face)
+                        # 3. 身份对比
+                        name, score = self._match_face(face_feat)
+                        
+                        current_face_name = name
+                        
+                        # 把名字附加到 detection 数组最后，方便绘图逻辑（可选）
+                        # 这里我们只取第一个人脸做报警判断
+                        conf = face[-1]
+                        self._trigger_alarm(raw_frame, conf, name)
+                        break # 简化：只处理检测到的第一个人
 
             frame_count += 1
 
@@ -154,21 +248,32 @@ class CameraSystem:
             if self.detections is not None:
                 for face in self.detections:
                     box = list(map(int, face[:4]))
-                    cv2.rectangle(annotated_frame, (box[0], box[1]), (box[0]+box[2], box[1]+box[3]), (0, 255, 0), 2)
+                    # 重新提取一次用于显示名字 (性能损耗很小)
+                    # 实际项目中应该缓存识别结果
+                    
+                    color = (0, 0, 255) # 默认红色 (陌生人)
+                    label = "Unknown"
+                    
+                    # 简单的重绘逻辑：如果刚才识别是熟人，这几帧都显示熟人
+                    # 这里为了简化代码，我们假设 detections 里存的数据不够多
+                    # 生产环境建议把 name 存到 self.detections 结构里
+                    
+                    if 'current_face_name' in locals() and current_face_name != "Unknown":
+                         color = (0, 255, 0) # 绿色 (熟人)
+                         label = current_face_name
+
+                    cv2.rectangle(annotated_frame, (box[0], box[1]), (box[0]+box[2], box[1]+box[3]), color, 2)
+                    cv2.putText(annotated_frame, f"{label}", (box[0], box[1]-10), 
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
                     
             with self.frame_lock:
                 self.frame = annotated_frame.copy()
 
         cap.release()
     
-    # ... (get_frame, stop 方法保持不变) ...
     def get_frame(self):
-        if not self.initialized:
-            # 这里如果未初始化，会缺少 app 参数，所以最好由外部显式初始化
-            print("[Warning] get_frame called before init!")
-            return None
         with self.frame_lock:
             return self.frame.copy() if self.frame is not None else None
-    
+            
     def stop(self):
         self.stopped = True
